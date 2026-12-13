@@ -1178,17 +1178,7 @@ namespace Avalonia.Media.Fonts
             // Check if the family already exists
             if (_glyphTypefaceCache.TryGetValue(familyName, out var glyphTypefaces))
             {
-                if (glyphTypefaces.TryGetValue(key, out var existing))
-                {
-                    if (ReferenceEquals(existing, glyphTypeface) || (existing is null && glyphTypeface is null))
-                    {
-                        return true;
-                    }
-
-                    return false;
-                }
-
-                return glyphTypefaces.TryAdd(key, glyphTypeface);
+                return TryAddToFamily(glyphTypefaces, key, glyphTypeface);
             }
 
             // Family doesn't exist yet. Create a new dictionary instance and try to install it.
@@ -1207,18 +1197,34 @@ namespace Avalonia.Media.Fonts
                 AddFontFamily(fontFamily);
             }
 
-            // Add or compare the glyphTypeface in the resulting dictionary.
-            if (dict.TryGetValue(key, out var existingAfter))
+            return TryAddToFamily(dict, key, glyphTypeface);
+        }
+
+        /// <summary>
+        /// Adds a glyph typeface to the cached faces of a family, or compares it with the one cached
+        /// under the key.
+        /// </summary>
+        /// <remarks>
+        /// A null entry only records that the platform could not match the family name for the key. A
+        /// face found later under that name replaces it, such as the face character fallback answers,
+        /// which reports the family in its name table that the platform could not match by name: the
+        /// typeface fallback returns is resolved by that name, and the null entry would hide the face.
+        /// </remarks>
+        private static bool TryAddToFamily(ConcurrentDictionary<FontCollectionKey, GlyphTypeface?> glyphTypefaces,
+            FontCollectionKey key, GlyphTypeface? glyphTypeface)
+        {
+            if (glyphTypefaces.TryGetValue(key, out var existing))
             {
-                if (ReferenceEquals(existingAfter, glyphTypeface) || (existingAfter is null && glyphTypeface is null))
+                if (ReferenceEquals(existing, glyphTypeface))
                 {
                     return true;
                 }
 
-                return false;
+                return existing is null && glyphTypeface is not null &&
+                       glyphTypefaces.TryUpdate(key, glyphTypeface, null);
             }
 
-            return dict.TryAdd(key, glyphTypeface);
+            return glyphTypefaces.TryAdd(key, glyphTypeface);
         }
 
         /// <summary>
