@@ -17,14 +17,14 @@ namespace Avalonia.Win32.Automation
 
         UIA.IRawElementProviderSimple? UIA.ISelectionItemProvider.GetSelectionContainer()
         {
-            var peer = InvokeSync<ISelectionItemProvider, ISelectionProvider?>(x => x.SelectionContainer);
-            return GetOrCreate(peer as AutomationPeer);
+            return InvokeSync<ISelectionItemProvider, AutomationNode?>(
+                x => GetOrCreate(x.SelectionContainer as AutomationPeer));
         }
 
         UIA.IRawElementProviderSimple[] UIA.ISelectionProvider.GetSelection()
         {
-            var peers = InvokeSync<ISelectionProvider, IReadOnlyList<AutomationPeer>>(x => x.GetSelection());
-            return peers.Select(x => (UIA.IRawElementProviderSimple)GetOrCreate(x)).ToArray();
+            return InvokeSync<ISelectionProvider, UIA.IRawElementProviderSimple[]>(
+                x => x.GetSelection().Select(peer => (UIA.IRawElementProviderSimple)GetOrCreate(peer)).ToArray());
         }
 
         void UIA.ISelectionItemProvider.AddToSelection() => InvokeSync<ISelectionItemProvider>(x => x.AddToSelection());

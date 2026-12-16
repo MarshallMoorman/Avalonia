@@ -14,6 +14,7 @@ namespace Avalonia.Automation.Peers
     public class ControlAutomationPeer : AutomationPeer
     {
         private IReadOnlyList<AutomationPeer>? _children;
+        private WeakReference<AutomationPeer>[]? _invalidatedChildren;
         private bool _childrenValid;
         private AutomationPeer? _parent;
         private bool _parentValid;
@@ -62,17 +63,28 @@ namespace Avalonia.Automation.Peers
 
         protected override IReadOnlyList<AutomationPeer> GetOrCreateChildrenCore()
         {
-            var children = _children ?? Array.Empty<AutomationPeer>();
-
             if (_childrenValid)
-                return children;
+                return _children ?? Array.Empty<AutomationPeer>();
 
             var newChildren = GetChildrenCore() ?? Array.Empty<AutomationPeer>();
 
-            foreach (var peer in children.Except(newChildren))
+            if (_invalidatedChildren is { } invalidatedChildren)
             {
-                if (peer.GetParent() == this)
-                    peer.TrySetParent(null);
+                var children = new List<AutomationPeer>(invalidatedChildren.Length);
+
+                foreach (var reference in invalidatedChildren)
+                {
+                    if (reference.TryGetTarget(out var child))
+                        children.Add(child);
+                }
+
+                foreach (var peer in children.Except(newChildren))
+                {
+                    if (peer.GetParent() == this)
+                        peer.TrySetParent(null);
+                }
+
+                _invalidatedChildren = null;
             }
 
             foreach (var peer in newChildren)
@@ -172,7 +184,22 @@ namespace Avalonia.Automation.Peers
         /// </summary>
         protected void InvalidateChildren()
         {
-            _childrenValid = false;
+            if (_childrenValid)
+            {
+                // The children may never be read again. Until they are, the old ones are only needed
+                // to clear the parent of those that are gone, so they must not be kept alive.
+                if (_children is { Count: > 0 } children)
+                {
+                    _invalidatedChildren = new WeakReference<AutomationPeer>[children.Count];
+
+                    for (var i = 0; i < children.Count; ++i)
+                        _invalidatedChildren[i] = new(children[i]);
+                }
+
+                _children = null;
+                _childrenValid = false;
+            }
+
             RaiseChildrenChangedEvent();
         }
 

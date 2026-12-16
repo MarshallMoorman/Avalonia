@@ -15,17 +15,28 @@ namespace Avalonia.Win32.Automation
     [GeneratedComClass]
     internal partial class RootAutomationNode : AutomationNode, IRawElementProviderFragmentRoot, IRawElementProviderHwndOverride
     {
+        // Only set when the root provider is not the peer itself, which the base class references.
+        private IRootProvider? _rootProvider;
+
+        // UI Automation asks for the window's provider again while it disconnects the node, when
+        // the window no longer exists.
+        private IRawElementProviderSimple? _host;
+
         public RootAutomationNode(AutomationPeer peer)
             : base(peer)
         {
-            Peer = base.Peer.GetProvider<IRootProvider>() ?? throw new AvaloniaInternalException(
+            var rootProvider = peer.GetProvider<IRootProvider>() ?? throw new AvaloniaInternalException(
                 "Attempt to create RootAutomationNode from peer which does not implement IRootProvider.");
-            Peer.FocusChanged += OnRootFocusChanged;
+
+            if (!ReferenceEquals(rootProvider, peer))
+                _rootProvider = rootProvider;
+
+            rootProvider.FocusChanged += OnRootFocusChanged;
         }
 
         public override IRawElementProviderFragmentRoot? GetFragmentRoot() => this;
-        public new IRootProvider Peer { get; }
-        public IWindowBaseImpl? WindowImpl => Peer.PlatformImpl as IWindowBaseImpl;
+        public new IRootProvider Peer => _rootProvider ?? (IRootProvider)base.Peer;
+        public IWindowBaseImpl? WindowImpl => (_rootProvider ?? TryGetPeer() as IRootProvider)?.PlatformImpl as IWindowBaseImpl;
 
         public IRawElementProviderFragment? ElementProviderFromPoint(double x, double y)
         {
@@ -33,25 +44,25 @@ namespace Avalonia.Win32.Automation
                 return null;
 
             var p = WindowImpl.PointToClient(new PixelPoint((int)x, (int)y));
-            var found = InvokeSync(() => Peer.GetPeerFromPoint(p));
-            var result = GetOrCreate(found) as IRawElementProviderFragment;
-            return result;
+            return InvokeSync(() => GetOrCreate(Peer.GetPeerFromPoint(p)));
         }
 
         public IRawElementProviderFragment? GetFocus()
         {
-            var focus = InvokeSync(() => Peer.GetFocus());
-            return GetOrCreate(focus);
+            return InvokeSync(() => GetOrCreate(Peer.GetFocus()));
         }
 
         public override IRawElementProviderSimple? GetHostRawElementProvider()
         {
+            if (IsDisconnected)
+                return _host;
+
             var handle = WindowImpl?.Handle?.Handle ?? IntPtr.Zero;
             if (handle == IntPtr.Zero)
                 return null;
             var hr = UiaCoreProviderApi.UiaHostProviderFromHwnd(handle, out var result);
             Marshal.ThrowExceptionForHR(hr);
-            return result;
+            return _host = result;
         }
 
         public IRawElementProviderSimple? GetOverrideProviderForHwnd(IntPtr hwnd)
@@ -76,6 +87,18 @@ namespace Avalonia.Win32.Automation
 
                 return null;
             });
+        }
+
+        protected override void OnDisconnecting(AutomationPeer peer)
+        {
+            (_rootProvider ?? (IRootProvider)peer).FocusChanged -= OnRootFocusChanged;
+            _rootProvider = null;
+        }
+
+        protected override void ForgetDetachedState()
+        {
+            base.ForgetDetachedState();
+            _host = null;
         }
 
         private void OnRootFocusChanged(object? sender, EventArgs e)

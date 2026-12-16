@@ -7,10 +7,12 @@ using System.Linq;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Runtime.InteropServices.Marshalling;
+using System.Threading;
 using Avalonia.Automation;
 using Avalonia.Automation.Peers;
 using Avalonia.Controls.Automation.Peers;
 using Avalonia.Threading;
+using Avalonia.VisualTree;
 using Avalonia.Win32.Automation.Interop;
 using AAP = Avalonia.Automation.Provider;
 using UIA = Avalonia.Win32.Automation.Interop;
@@ -57,23 +59,66 @@ namespace Avalonia.Win32.Automation
 
         private static ConditionalWeakTable<AutomationPeer, AutomationNode> s_nodes = new();
 
+        // Nodes whose control has left the visual tree and that are waiting to be disconnected.
+        // Only accessed on the UI thread.
+        private static readonly List<AutomationNode> s_detachedNodes = new();
+        private static bool s_isDisconnectQueued;
+        private static readonly object s_releaseLock = new();
+
         private readonly int[] _runtimeId;
+
+        // UI Automation holds a COM reference to each node that it has handed to a client, at least
+        // until the client releases the element. The peer of a control is kept alive by its control,
+        // so it is referenced weakly: the node must not keep a removed control alive.
+        private readonly WeakReference<AutomationPeer>? _weakPeer;
+
+        // Other peers are referenced strongly. Such a node is disconnected together with the node of
+        // the nearest control above it in the automation tree, which lists it in _dependents.
+        private AutomationPeer? _strongPeer;
+        private List<WeakReference<AutomationNode>>? _dependents;
+        private volatile bool _isDisconnected;
+
+        // UI Automation asks a node for its fragment root and its parent while it disconnects it.
+        // They are recorded when the control leaves the visual tree.
+        private IRawElementProviderFragmentRoot? _detachedRoot;
+        private AutomationNode? _detachedParent;
 
         private static readonly int s_pid = GetProcessId();
 
         public AutomationNode(AutomationPeer peer)
         {
-            _runtimeId = new int[] { 3, GetHashCode() };
-            Peer = peer;
+            // From the peer, so that the ID stays the same when the peer gets a new node.
+            _runtimeId = new int[] { 3, RuntimeHelpers.GetHashCode(peer) };
+
+            if (peer is ControlAutomationPeer controlPeer)
+            {
+                _weakPeer = new(peer);
+                controlPeer.Owner.DetachedFromVisualTree += OnOwnerDetachedFromVisualTree;
+            }
+            else
+            {
+                _strongPeer = peer;
+
+                if (FindControlNodeAbove(peer) is { } controlNode)
+                    (controlNode._dependents ??= new()).Add(new(this));
+            }
+
             s_nodes.Add(peer, this);
             peer.ChildrenChanged += OnPeerChildrenChanged;
             peer.PropertyChanged += OnPeerPropertyChanged;
 
-            if (Peer.GetProvider<AAP.IEmbeddedRootProvider>() is { } embeddedRoot)
+            if (peer.GetProvider<AAP.IEmbeddedRootProvider>() is { } embeddedRoot)
                 embeddedRoot.FocusChanged += OnEmbeddedRootFocusChanged;
         }
 
-        public AutomationPeer Peer { get; protected set; }
+        /// <summary>
+        /// Gets the peer that the node represents.
+        /// </summary>
+        /// <exception cref="COMException">
+        /// <c>UIA_E_ELEMENTNOTAVAILABLE</c>: the node has been disconnected or its peer no longer exists.
+        /// </exception>
+        public AutomationPeer Peer => TryGetPeer() ??
+            throw new COMException("Element not available.", UiaCoreTypesApi.UIA_E_ELEMENTNOTAVAILABLE);
 
         public virtual Rect GetBoundingRectangle()
         {
@@ -82,6 +127,9 @@ namespace Avalonia.Win32.Automation
 
         public virtual IRawElementProviderFragmentRoot? GetFragmentRoot()
         {
+            if (_isDisconnected)
+                return _detachedRoot;
+
             return InvokeSync(() => GetRoot());
         }
 
@@ -157,6 +205,9 @@ namespace Avalonia.Win32.Automation
 
         public virtual IRawElementProviderFragment? Navigate(NavigateDirection direction)
         {
+            if (_isDisconnected)
+                return direction == NavigateDirection.Parent ? _detachedParent : null;
+
             AutomationNode? GetSibling(int direction)
             {
                 var children = Peer.GetParent()?.GetChildren();
@@ -197,6 +248,33 @@ namespace Avalonia.Win32.Automation
         }
 
         public static void Release(AutomationPeer peer) => s_nodes.Remove(peer);
+
+        protected AutomationPeer? TryGetPeer()
+        {
+            if (_isDisconnected)
+                return null;
+            if (_strongPeer is { } peer)
+                return peer;
+            return _weakPeer is not null && _weakPeer.TryGetTarget(out peer) ? peer : null;
+        }
+
+        /// <summary>
+        /// Called on the UI thread when the node stops representing its peer.
+        /// </summary>
+        protected virtual void OnDisconnecting(AutomationPeer peer)
+        {
+        }
+
+        /// <summary>
+        /// Drops what the node keeps to be able to answer UI Automation while it is disconnected.
+        /// </summary>
+        protected virtual void ForgetDetachedState()
+        {
+            _detachedRoot = null;
+            _detachedParent = null;
+        }
+
+        protected bool IsDisconnected => _isDisconnected;
 
         IRawElementProviderSimple[]? IRawElementProviderFragment.GetEmbeddedFragmentRoots() => null;
         void IRawElementProviderSimple2.ShowContextMenu() => InvokeSync(() => Peer.ShowContextMenu());
@@ -314,6 +392,141 @@ namespace Avalonia.Win32.Automation
         private void OnPeerChildrenChanged(object? sender, EventArgs e)
         {
             RaiseChildrenChanged();
+        }
+
+        private static AutomationNode? FindControlNodeAbove(AutomationPeer peer)
+        {
+            // The limit is only a guard against a peer whose parents form a loop.
+            for (var i = 0; i < 16; ++i)
+            {
+                if (peer.GetParent() is not { } parent)
+                    return null;
+                if (parent is ControlAutomationPeer)
+                    return GetOrCreate(parent);
+                peer = parent;
+            }
+
+            return null;
+        }
+
+        private void OnOwnerDetachedFromVisualTree(object? sender, VisualTreeAttachmentEventArgs e)
+        {
+            if (TryGetPeer() is not { } peer)
+                return;
+
+            // The peers still know their old parents here.
+            _detachedRoot = peer.GetAutomationRoot() is { } root && s_nodes.TryGetValue(root, out var rootNode) ?
+                rootNode as IRawElementProviderFragmentRoot :
+                null;
+            _detachedParent = peer.GetParent() is { } parent && s_nodes.TryGetValue(parent, out var parentNode) ?
+                parentNode :
+                null;
+
+            // The control may only be moving to another parent, so wait until the dispatcher has
+            // nothing more urgent to do and then disconnect the nodes that are still detached.
+            s_detachedNodes.Add(this);
+
+            if (!s_isDisconnectQueued)
+            {
+                s_isDisconnectQueued = true;
+                Dispatcher.UIThread.Post(DisconnectDetachedNodes, DispatcherPriority.Background);
+            }
+        }
+
+        private static void DisconnectDetachedNodes()
+        {
+            var nodes = s_detachedNodes.ToArray();
+            var disconnected = new List<AutomationNode>(nodes.Length);
+
+            s_detachedNodes.Clear();
+            s_isDisconnectQueued = false;
+
+            foreach (var node in nodes)
+            {
+                if (node.TryGetPeer() is ControlAutomationPeer peer && peer.Owner.IsAttachedToVisualTree())
+                    node.ForgetDetachedState();
+                else
+                    node.Disconnect(disconnected);
+            }
+
+            // UiaDisconnectProvider was added in Windows 8. It makes an outgoing COM call for each
+            // node, which is slow on the UI thread and not allowed there while a sent message is
+            // being handled. A disconnected node answers without the UI thread.
+            if (disconnected.Count > 0 && OperatingSystem.IsWindowsVersionAtLeast(6, 2))
+                ThreadPool.QueueUserWorkItem(ReleaseFromUiAutomation, disconnected, false);
+        }
+
+        /// <summary>
+        /// Breaks the link between the node and its peer, and does the same for the nodes that
+        /// depend on it.
+        /// </summary>
+        /// <remarks>
+        /// Requests from clients for a disconnected node fail with <c>UIA_E_ELEMENTNOTAVAILABLE</c>. If
+        /// the peer is exposed to UI Automation again, it gets a new node.
+        /// </remarks>
+        /// <param name="disconnected">Receives the nodes that were connected until now.</param>
+        private void Disconnect(List<AutomationNode> disconnected)
+        {
+            if (_isDisconnected)
+                return;
+
+            if (_dependents is { } dependents)
+            {
+                _dependents = null;
+
+                foreach (var reference in dependents)
+                {
+                    if (!reference.TryGetTarget(out var dependent) || dependent._isDisconnected)
+                        continue;
+
+                    dependent._detachedRoot = this as IRawElementProviderFragmentRoot ?? _detachedRoot;
+                    dependent._detachedParent = this;
+                    dependent.Disconnect(disconnected);
+                }
+            }
+
+            if (TryGetPeer() is { } peer)
+            {
+                peer.ChildrenChanged -= OnPeerChildrenChanged;
+                peer.PropertyChanged -= OnPeerPropertyChanged;
+
+                if (peer.GetProvider<AAP.IEmbeddedRootProvider>() is { } embeddedRoot)
+                    embeddedRoot.FocusChanged -= OnEmbeddedRootFocusChanged;
+
+                if (peer is ControlAutomationPeer controlPeer)
+                    controlPeer.Owner.DetachedFromVisualTree -= OnOwnerDetachedFromVisualTree;
+
+                OnDisconnecting(peer);
+
+                if (s_nodes.TryGetValue(peer, out var node) && ReferenceEquals(node, this))
+                    s_nodes.Remove(peer);
+            }
+
+            _isDisconnected = true;
+            _strongPeer = null;
+            disconnected.Add(this);
+        }
+
+        /// <summary>
+        /// Tells UI Automation to release the references that it holds to disconnected nodes. Without
+        /// this, it keeps them for as long as a client holds the elements.
+        /// </summary>
+        private static void ReleaseFromUiAutomation(List<AutomationNode> nodes)
+        {
+            // One batch at a time: UI Automation also asks the root of each node, which may be
+            // part of another batch.
+            lock (s_releaseLock)
+            {
+                foreach (var node in nodes)
+                {
+                    // The result doesn't matter: the node no longer keeps anything alive either way.
+                    UiaCoreProviderApi.UiaDisconnectProvider(node);
+                }
+
+                // Only now: the root is usually part of the same batch.
+                foreach (var node in nodes)
+                    node.ForgetDetachedState();
+            }
         }
 
         private void OnPeerPropertyChanged(object? sender, AutomationPropertyChangedEventArgs e)
