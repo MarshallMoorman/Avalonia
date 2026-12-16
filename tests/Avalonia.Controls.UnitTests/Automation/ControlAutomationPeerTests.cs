@@ -1,6 +1,7 @@
 ﻿using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Runtime.CompilerServices;
 using Avalonia.Android;
 using Avalonia.Automation;
 using Avalonia.Automation.Peers;
@@ -106,6 +107,52 @@ namespace Avalonia.Controls.UnitTests.Automation
 
                 children = target.GetChildren();
                 Assert.Equal(1, children.Count);
+            }
+
+            [Fact]
+            public void Does_Not_Keep_Removed_Child_Alive_When_Children_Are_Not_Read_Again()
+            {
+                var panel = new Panel();
+                var target = CreatePeer(panel);
+                var child = AddChildAndReadChildren(panel, target);
+
+                panel.Children.Clear();
+
+                GC.Collect();
+                GC.WaitForPendingFinalizers();
+                GC.Collect();
+
+                Assert.False(child.IsAlive);
+            }
+
+            [Fact]
+            public void Clears_Parent_Of_Child_That_Is_No_Longer_A_Child()
+            {
+                var child = new Border();
+                var panel = new Panel { Children = { child } };
+                var target = CreatePeer(panel);
+                var childPeer = CreatePeer(child);
+
+                Assert.Equal(new[] { childPeer }, target.GetChildren());
+                Assert.Same(target, childPeer.GetParent());
+
+                child.IsVisible = false;
+
+                Assert.Empty(target.GetChildren());
+                Assert.Null(childPeer.GetParent());
+            }
+
+            [MethodImpl(MethodImplOptions.NoInlining)]
+            private static WeakReference AddChildAndReadChildren(Panel panel, AutomationPeer peer)
+            {
+                var child = new Border { Child = new Border() };
+                panel.Children.Add(child);
+
+                // Read the whole subtree, as an automation client does.
+                var childPeer = Assert.Single(peer.GetChildren());
+                Assert.Single(childPeer.GetChildren());
+
+                return new WeakReference(child);
             }
 
             [Fact]
